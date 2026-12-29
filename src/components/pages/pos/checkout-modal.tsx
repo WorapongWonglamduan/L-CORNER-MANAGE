@@ -19,6 +19,7 @@ import { PAYMENT_METHODS, PaymentMethod } from "@/constants/payment";
 import { useTranslations } from "next-intl";
 import { toast } from "@/lib/toast";
 import type { DisplayPaymentState } from "./helper";
+import type { PaymentGatewayFlags } from "@/lib/payments/public-config";
 
 // Distinct selection values from PAYMENT_METHODS.QR — that one stays the
 // existing client-generated, unconfirmed PromptPay payload (no gateway,
@@ -70,7 +71,7 @@ interface CheckoutModalProps {
   onConfirm: (paymentMethod: string, promotionCode?: string) => Promise<void>;
   /** Starts a gateway-backed payment (e.g. Omise PromptPay) — returns the
    * created PaymentIntent, resolved or still pending. The button itself is
-   * only shown when NEXT_PUBLIC_OMISE_PUBLIC_KEY is configured, regardless
+   * only shown when `paymentGateways.omise` is true, regardless
    * of whether this prop is wired up. */
   onStartGatewayCheckout?: (
     driver: string,
@@ -81,6 +82,8 @@ interface CheckoutModalProps {
    * a direct cash/card/manual-QR checkout, once a gateway payment actually
    * resolves to a real Sale. */
   onGatewaySaleCreated?: (sale: { id: string; sale_number?: string; total_amount?: number }) => Promise<void>;
+  /** Which gateway buttons to show, read from the server's runtime env. */
+  paymentGateways: PaymentGatewayFlags;
 }
 
 interface PromoValidation {
@@ -112,6 +115,7 @@ export function CheckoutModal({
   onConfirm,
   onStartGatewayCheckout,
   onGatewaySaleCreated,
+  paymentGateways,
 }: CheckoutModalProps) {
   const t = useTranslations("pos");
   const tCommon = useTranslations("common");
@@ -120,18 +124,11 @@ export function CheckoutModal({
   const [promoError, setPromoError] = useState("");
   const [promoLoading, setPromoLoading] = useState(false);
 
-  // NEXT_PUBLIC_* vars are inlined into the client bundle at build time —
-  // reading it here (rather than threading a prop through) is enough to
-  // decide whether to even show the button, independent of whether the
-  // server-side OMISE_SECRET_KEY is also set (if it isn't, createCharge
-  // itself will fail with a clear error once actually attempted).
-  const omiseConfigured = !!process.env.NEXT_PUBLIC_OMISE_PUBLIC_KEY;
-  // PayPal's Orders API is pure server-to-server (no client-side tokenizing
-  // SDK involved in this QR-redirect flow), so there's no public key to read
-  // here — this flag exists purely to gate the button's visibility, mirrored
-  // by the real PAYPAL_CLIENT_ID/PAYPAL_CLIENT_SECRET check server-side in
-  // PayPalDriver's constructor.
-  const paypalConfigured = process.env.NEXT_PUBLIC_PAYPAL_ENABLED === "true";
+  // Passed down from the POS page, which reads them from the server's runtime
+  // env (src/lib/payments/public-config.ts) — so toggling a gateway is a
+  // server .env change, not a rebuild.
+  const omiseConfigured = paymentGateways.omise;
+  const paypalConfigured = paymentGateways.paypal;
 
   const [gatewayIntent, setGatewayIntent] = useState<PaymentIntentView | null>(null);
   const gatewayPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
