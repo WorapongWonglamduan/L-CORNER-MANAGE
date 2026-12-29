@@ -49,18 +49,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # NEXT_PUBLIC_* vars must be build ARGs, not just runtime environment
-      # (see the Dockerfile builder stage and the note below) — only takes
-      # effect on `docker compose build`; the actual production image comes
-      # from GitHub Actions (build-args set there via repo Variables), which
-      # this compose file's `app` service only ever pulls, never builds.
-      args:
-        NEXT_PUBLIC_OMISE_PUBLIC_KEY: ${NEXT_PUBLIC_OMISE_PUBLIC_KEY:-}
-        NEXT_PUBLIC_PAYPAL_ENABLED: ${NEXT_PUBLIC_PAYPAL_ENABLED:-false}
-        # Same NEXT_PUBLIC_* build-time rule — must be a build arg, not just
-        # runtime environment, for src/lib/payments/paypal-driver.ts's
-        # redirect URLs to ever be correct in a built image.
-        NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-http://localhost:3077}
+      # No build args: the image carries no config. Everything under
+      # `environment:` below is read from this stack's .env at container start.
     # See the ENV_SUFFIX note on the postgres service above — this is also
     # the hostname Caddy's reverse_proxy block targets on shared-proxy, so a
     # UAT stack's Caddy block must reference l-corner-app-uat, not this name.
@@ -108,14 +98,19 @@ services:
       R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
       R2_BUCKET_NAME: ${R2_BUCKET_NAME:-}
       R2_PUBLIC_BASE_URL: ${R2_PUBLIC_BASE_URL:-}
-      # Payment gateways (src/lib/payments) — see env.template. Note:
-      # NEXT_PUBLIC_OMISE_PUBLIC_KEY / NEXT_PUBLIC_PAYPAL_ENABLED are also
-      # wired as build args above (`app.build.args`) — Next.js inlines
-      # NEXT_PUBLIC_* vars into the client bundle during the build, not at
-      # container runtime, so setting them only here would have no effect.
+      # Public base URL for PayPal's return/cancel redirects
+      # (src/lib/payments/paypal-driver.ts). Defaults to NEXTAUTH_URL, which
+      # is already this stack's public URL, so most stacks need not set it.
+      APP_URL: ${APP_URL:-${NEXTAUTH_URL:-http://localhost:3077}}
+      # Payment gateways (src/lib/payments) — see env.template. All read at
+      # runtime; the POS page passes on/off flags to the client as props.
       OMISE_SECRET_KEY: ${OMISE_SECRET_KEY:-}
-      OMISE_PUBLIC_KEY: ${OMISE_PUBLIC_KEY:-}
+      # Falls back to the old NEXT_PUBLIC_* names so a stack .env that hasn't
+      # been renamed yet keeps working. Drop the fallbacks once every stack
+      # .env uses the new names.
+      OMISE_PUBLIC_KEY: ${OMISE_PUBLIC_KEY:-${NEXT_PUBLIC_OMISE_PUBLIC_KEY:-}}
       OMISE_WEBHOOK_SECRET: ${OMISE_WEBHOOK_SECRET:-}
+      PAYPAL_ENABLED: ${PAYPAL_ENABLED:-${NEXT_PUBLIC_PAYPAL_ENABLED:-false}}
       PAYPAL_CLIENT_ID: ${PAYPAL_CLIENT_ID:-}
       PAYPAL_CLIENT_SECRET: ${PAYPAL_CLIENT_SECRET:-}
       PAYPAL_API_BASE: ${PAYPAL_API_BASE:-}
@@ -135,6 +130,30 @@ services:
       # own/create it itself.
       - l-corner-network
       - shared-proxy
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # One-shot migration runner (Dockerfile `migrator` stage). The `migrate`
+  # profile keeps it out of a plain `docker compose up -d`; deploy.yml runs it
+  # explicitly with `docker compose --profile migrate run --rm migrate`, so
+  # the DB credentials come from this stack's .env instead of GitHub secrets.
+  # IMAGE_TAG picks prod's `migrate-latest` or UAT's `migrate-staging`.
+  migrate:
+    image: ghcr.io/worapongwonglamduan/l-corner-manage:migrate-${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrator
+    profiles: ["migrate"]
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_DATABASE: ${DB_DATABASE:-l_corner_pos}
+      DB_USERNAME: ${DB_USERNAME:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+    networks:
+      - l-corner-network
     depends_on:
       postgres:
         condition: service_healthy

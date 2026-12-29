@@ -15,13 +15,14 @@ import { Pagination } from "@/components/ui/pagination";
 import { PRODUCTS_TYPES, INPUT_TYPES } from "@/constants/input-types";
 import { DynamicFormFields } from "@/components/dynamic-form/dynamic-form-fields";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
+import type { PaymentGatewayFlags } from "@/lib/payments/public-config";
 
 interface POSFilterValues {
   searchQuery: string;
   warehouseId: string;
 }
 
-export default function POSContent() {
+export default function POSContent({ paymentGateways }: { paymentGateways: PaymentGatewayFlags }) {
   const {
     catalog,
     cart,
@@ -384,6 +385,7 @@ export default function POSContent() {
         onConfirm={handleCheckout}
         onStartGatewayCheckout={startGatewayCheckout}
         onGatewaySaleCreated={finalizeSuccessfulSale}
+        paymentGateways={paymentGateways}
       />
 
       {/* Topping Customization Modal */}

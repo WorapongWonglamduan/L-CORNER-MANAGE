@@ -63,7 +63,8 @@ export class PayPalDriver implements PaymentDriver {
   constructor() {
     this.clientId = requireEnv("PAYPAL_CLIENT_ID");
     this.clientSecret = requireEnv("PAYPAL_CLIENT_SECRET");
-    this.appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3077";
+    // Runtime server env (no NEXT_PUBLIC_ prefix, so never inlined at build).
+    this.appUrl = process.env.APP_URL || "http://localhost:3077";
   }
 
   // Fetched fresh on every call rather than cached — simplest correct
