@@ -143,17 +143,24 @@ jobs:
     needs: build-and-push
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    # id-token: write lets the Tailscale action request GitHub's OIDC token.
+    permissions:
+      contents: read
+      id-token: write
     environment: ${{ github.ref_name == 'main' && 'production-db-migrate' || 'uat-db-migrate' }}
     steps:
       # SSH is only reachable over Tailscale (the VPS has no public IP) — this
       # runner has to join the tailnet before it can reach VPS_HOST at all.
-      # TAILSCALE_AUTHKEY should be a reusable, ephemeral key (Tailscale admin
-      # console → Settings → Keys) so repeated CI runs don't pile up dead
-      # nodes in the tailnet.
+      # Authenticates with GitHub's OIDC token (workload identity federation),
+      # so there is no Tailscale key stored here that can expire.
       - name: Connect to Tailscale
-        uses: tailscale/github-action@v3
+        uses: tailscale/github-action@v4
         with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:ci
+          # Wait until the server is reachable over the tailnet before SSH.
+          ping: ${{ secrets.VPS_HOST }}
           version: latest
 
       # Migrations run on the VPS itself, inside the stack's compose network,
@@ -181,13 +188,21 @@ jobs:
   deploy:
     needs: [build-and-push, migrate-db]
     runs-on: ubuntu-latest
+    # id-token: write lets the Tailscale action request GitHub's OIDC token.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       # Same reasoning as migrate-db's Tailscale step above — this runner
       # needs to be on the tailnet before it can reach VPS_HOST at all.
       - name: Connect to Tailscale
-        uses: tailscale/github-action@v3
+        uses: tailscale/github-action@v4
         with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:ci
+          # Wait until the server is reachable over the tailnet before SSH.
+          ping: ${{ secrets.VPS_HOST }}
           version: latest
 
       # The VPS needs its own `git pull` (not just a new image) so that
