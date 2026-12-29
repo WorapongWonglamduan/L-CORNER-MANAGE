@@ -19,25 +19,27 @@ COPY . .
 
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# Next.js inlines NEXT_PUBLIC_* vars into the client bundle at build time, not
-# at container runtime — must arrive as build ARGs (wired from docker-compose
-# build.args / the GitHub Actions build-push-action step), not just the
-# runner stage's `environment:` block in docker-compose.yml.
-ARG NEXT_PUBLIC_OMISE_PUBLIC_KEY
-ARG NEXT_PUBLIC_PAYPAL_ENABLED
-# Same rule applies here — src/lib/payments/paypal-driver.ts reads this at
-# "runtime" via process.env, but Next's compiler still statically inlines it
-# at build time since the file is server code Next itself bundles. Left
-# unset, it silently falls back to the code's own http://localhost:3077
-# default, which is wrong in any deployed environment.
-ARG NEXT_PUBLIC_APP_URL
-ENV NEXT_PUBLIC_OMISE_PUBLIC_KEY=${NEXT_PUBLIC_OMISE_PUBLIC_KEY}
-ENV NEXT_PUBLIC_PAYPAL_ENABLED=${NEXT_PUBLIC_PAYPAL_ENABLED}
-ENV NEXT_PUBLIC_APP_URL=${NEXT_PUBLIC_APP_URL}
+# No config is baked into this image: there are no NEXT_PUBLIC_* vars, and
+# every setting (APP_URL, payment gateway flags, secrets) is read from the
+# stack's own .env at container runtime. That makes the image environment-
+# agnostic — the same build can run as UAT or prod.
 
 RUN npx prisma generate
 RUN npm run build
 
+# Migration runner: same lockfile-resolved node_modules (includes the prisma
+# CLI from devDependencies), plus only the schema/migrations it needs. Run on
+# the VPS via `docker compose --profile migrate run --rm migrate`, so DB
+# credentials come from the stack's .env and never have to live in GitHub.
+FROM base AS migrator
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json prisma.config.ts ./
+COPY prisma ./prisma
+CMD ["npx", "prisma", "migrate", "deploy"]
+
+# Listed last on purpose: the final stage is the default build target, so a
+# plain `docker build` / `docker compose build` still produces the app image.
 FROM base AS runner
 WORKDIR /app
 

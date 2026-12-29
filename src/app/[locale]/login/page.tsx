@@ -1,3 +1,4 @@
+import { connection } from 'next/server'
 import { getTranslations } from 'next-intl/server'
 import LoginPageContent from '@/components/pages/login'
 
@@ -21,6 +22,9 @@ export default async function LoginPage() {
   // NODE_ENV differ from "production" in a deployed standalone build, so a
   // dedicated var (SITE, set per stack in docker-compose.yml) is the only
   // way to tell which environment this is.
+  // Render per request so SITE comes from the container's runtime env, never
+  // a value frozen at `next build`.
+  await connection()
   const showTestAccount = process.env.SITE !== 'production'
 
   return <LoginPageContent showTestAccount={showTestAccount} />

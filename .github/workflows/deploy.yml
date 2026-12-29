@@ -84,19 +84,15 @@ jobs:
 
       # main -> prod's `latest` tag; staging -> a separate `staging` tag, so
       # the two environments' images (and IMAGE_TAG in each stack's own
-      # .env, see env.template) never overwrite each other on GHCR. Also
-      # resolves which of the two NEXT_PUBLIC_APP_URL_* repo Variables gets
-      # baked into this image — prod and UAT are different public URLs, and
-      # unlike the other NEXT_PUBLIC_* build-args, this one can't be a single
-      # shared vars.* value.
-      - name: Resolve image tag and app URL from branch
+      # .env, see env.template) never overwrite each other on GHCR. The image
+      # itself carries no environment-specific config any more — APP_URL and
+      # the payment flags come from each stack's .env at runtime.
+      - name: Resolve image tag from branch
         run: |
           if [ "${{ github.ref_name }}" = "main" ]; then
             echo "TAG=latest" >> "$GITHUB_ENV"
-            echo "APP_URL=${{ vars.NEXT_PUBLIC_APP_URL_PROD }}" >> "$GITHUB_ENV"
           else
             echo "TAG=staging" >> "$GITHUB_ENV"
-            echo "APP_URL=${{ vars.NEXT_PUBLIC_APP_URL_UAT }}" >> "$GITHUB_ENV"
           fi
 
       - uses: docker/setup-buildx-action@v3
@@ -107,22 +103,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # No build-args: the image carries no config. Every setting is read
+      # from the stack's .env at container runtime (see docker-compose.yml).
       - uses: docker/build-push-action@v6
         with:
           context: .
+          target: runner
           push: true
-          # Next.js inlines NEXT_PUBLIC_* vars at build time — these must be
-          # repo Variables (Settings → Secrets and variables → Actions →
-          # Variables), not Secrets, since both are safe to expose client-side
-          # (env.template explains why) and `vars.*` (unlike `secrets.*`)
-          # renders as an empty string rather than erroring when unset.
-          build-args: |
-            NEXT_PUBLIC_OMISE_PUBLIC_KEY=${{ vars.NEXT_PUBLIC_OMISE_PUBLIC_KEY }}
-            NEXT_PUBLIC_PAYPAL_ENABLED=${{ vars.NEXT_PUBLIC_PAYPAL_ENABLED }}
-            NEXT_PUBLIC_APP_URL=${{ env.APP_URL }}
           tags: |
             ${{ env.IMAGE }}:${{ env.TAG }}
             ${{ env.IMAGE }}:${{ env.TAG }}-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Migration runner image (Dockerfile `migrator` stage), used by the
+      # migrate-db job below. Shares the `deps` layer cache with the app build.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: migrator
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:migrate-${{ env.TAG }}
+            ${{ env.IMAGE }}:migrate-${{ env.TAG }}-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -142,61 +145,38 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'main' && 'production-db-migrate' || 'uat-db-migrate' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - run: npx prisma generate
-
-      # Postgres is bound to 127.0.0.1 on the VPS on purpose (docker-
-      # compose.yml) — never reachable from the internet directly — so this
-      # runner reaches it the same way a human would for a GUI client: an
-      # SSH tunnel through the VPS, port-forwarded to whichever stack's own
-      # host port this branch targets.
-      - name: Resolve this branch's DB port/name on the VPS
-        run: |
-          if [ "${{ github.ref_name }}" = "main" ]; then
-            echo "VPS_DB_PORT=${{ vars.PROD_DB_PORT || '5435' }}" >> "$GITHUB_ENV"
-            echo "VPS_DB_DATABASE=${{ vars.PROD_DB_DATABASE || 'l_corner_pos' }}" >> "$GITHUB_ENV"
-          else
-            echo "VPS_DB_PORT=${{ vars.UAT_DB_PORT || '5436' }}" >> "$GITHUB_ENV"
-            echo "VPS_DB_DATABASE=${{ vars.UAT_DB_DATABASE || 'l_corner_pos_uat' }}" >> "$GITHUB_ENV"
-          fi
-
-      # Postgres and SSH itself are only reachable over Tailscale now (the
-      # VPS has no public IP) — this runner has to join the tailnet before
-      # it can even resolve/route to VPS_HOST, let alone open the tunnel
-      # below. TAILSCALE_AUTHKEY should be a reusable, ephemeral key
-      # (Tailscale admin console → Settings → Keys) so repeated CI runs
-      # don't pile up dead nodes in the tailnet.
+      # SSH is only reachable over Tailscale (the VPS has no public IP) — this
+      # runner has to join the tailnet before it can reach VPS_HOST at all.
+      # TAILSCALE_AUTHKEY should be a reusable, ephemeral key (Tailscale admin
+      # console → Settings → Keys) so repeated CI runs don't pile up dead
+      # nodes in the tailnet.
       - name: Connect to Tailscale
         uses: tailscale/github-action@v3
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
           version: latest
 
-      - name: Open SSH tunnel to the VPS's Postgres
-        run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh -o StrictHostKeyChecking=no -f -N \
-            -L 5433:127.0.0.1:${{ env.VPS_DB_PORT }} \
-            -i ~/.ssh/deploy_key \
-            ${{ secrets.VPS_SSH_USER }}@${{ secrets.VPS_HOST }}
-          # Give the background tunnel a moment to actually establish before
-          # Prisma tries to connect through it.
-          sleep 3
-
-      - run: npx prisma migrate deploy
-        env:
-          DB_HOST: localhost
-          DB_PORT: 5433
-          DB_DATABASE: ${{ env.VPS_DB_DATABASE }}
-          DB_USERNAME: ${{ secrets.VPS_DB_USERNAME }}
-          DB_PASSWORD: ${{ secrets.VPS_DB_PASSWORD }}
+      # Migrations run on the VPS itself, inside the stack's compose network,
+      # using the migrator image built above. DB name/credentials come from
+      # that stack's own .env, so GitHub holds no database secrets. `git pull`
+      # first so the stack's docker-compose.yml has the `migrate` service.
+      # main -> VPS_APP_DIR (prod); staging -> VPS_APP_DIR_UAT.
+      - name: Apply migrations on the VPS
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_SSH_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -e
+            if [ "${{ github.ref_name }}" = "main" ]; then
+              cd ${{ secrets.VPS_APP_DIR }}
+            else
+              cd ${{ secrets.VPS_APP_DIR_UAT }}
+            fi
+            git pull
+            docker compose --profile migrate pull migrate
+            docker compose --profile migrate run --rm migrate
 
   deploy:
     needs: [build-and-push, migrate-db]
